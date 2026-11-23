@@ -159,6 +159,12 @@ public class TelnetSession implements Closeable {
         synchronized (charBuffer) {
             if (reader != null) {
                 try {
+                    if (!charBuffer.hasRemaining()) {
+                        notifyInputAvailable(); // let listeners consume the complete lines first
+                        if (!charBuffer.hasRemaining()) {
+                            makeRoom();
+                        }
+                    }
                     reader.read(charBuffer);
                 } catch (IOException e) {
                     logger.debug("TelnetSession readInput: error reading: {}", e.getMessage());
@@ -173,6 +179,23 @@ public class TelnetSession implements Closeable {
                 logger.debug("TelnetSession readInput: reader is null - session is closed");
                 throw new IOException("Session is closed");
             }
+        }
+    }
+
+    /**
+     * Frees space in a full buffer. Complete lines nobody consumed are dropped and a partial last line is kept. A
+     * partial line that fills the whole buffer can never be completed into a valid response, so it is dropped as
+     * well; keeping it would leave no room to read the rest of the input, and the session would stall.
+     */
+    private void makeRoom() {
+        charBuffer.flip();
+        String data = charBuffer.toString();
+        charBuffer.clear();
+        int lastLineEnd = data.lastIndexOf('\n');
+        if (lastLineEnd == -1) {
+            logger.debug("TelnetSession discarding {} characters without a line end", data.length());
+        } else {
+            charBuffer.put(data, lastLineEnd + 1, data.length());
         }
     }
 
