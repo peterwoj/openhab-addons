@@ -50,7 +50,8 @@ public class TelnetSessionTest {
 
     @AfterEach
     public void tearDown() throws IOException {
-        session.close();
+        // Bounded, so that a session whose reader thread is stuck fails the test instead of hanging the build
+        assertTimeoutPreemptively(Duration.ofSeconds(WAIT_SECONDS), session::close);
         server.close();
     }
 
