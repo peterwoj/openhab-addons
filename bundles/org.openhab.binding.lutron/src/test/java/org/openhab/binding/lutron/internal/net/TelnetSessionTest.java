@@ -153,11 +153,54 @@ public class TelnetSessionTest {
 
         peer.send("X".repeat(20_000) + "\r\n~OUTPUT,1,1,10.00\r\n");
 
+        assertEquals("~OUTPUT,1,1,10.00", nextLine());
+    }
+
+    @Test
+    public void restOfALineLongerThanTheBufferIsNotDelivered() throws Exception {
+        collectLines();
+        session.open("127.0.0.1", server.port());
+        FakeTelnetServer.Connection peer = server.accept();
+
+        // The buffer holds 8192 characters, so the rest of this line would read as a response of its own
+        peer.send("X".repeat(8_192) + "~OUTPUT,1,1,99.00\r\n~OUTPUT,1,1,10.00\r\n");
+
+        assertEquals("~OUTPUT,1,1,10.00", nextLine());
+        assertNull(lines.poll(300, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void promptAfterTextLongerThanTheBufferIsFound() throws Exception {
+        session.open("127.0.0.1", server.port());
+        FakeTelnetServer.Connection peer = server.accept();
+
+        peer.send("X".repeat(10_000) + "login: ");
+
+        assertTrue(session.waitFor("login: ", TimeUnit.SECONDS.toMillis(WAIT_SECONDS)).hasMatch());
+
+        collectLines();
+        peer.send("~OUTPUT,1,1,10.00\r\n");
+        assertEquals("~OUTPUT,1,1,10.00", nextLine());
+    }
+
+    @Test
+    public void aLineIsNotJoinedToTheInputOfThePreviousConnection() throws Exception {
+        collectLines();
+        session.open("127.0.0.1", server.port());
+        FakeTelnetServer.Connection first = server.accept();
+        first.send("~OUTPUT,1,1,10.00\r\n~OUTPUT,1,1,5");
+        assertEquals("~OUTPUT,1,1,10.00", nextLine());
+        Thread.sleep(300); // let the partial line arrive
+        session.close();
+
+        session.open("127.0.0.1", server.port());
+        server.accept().send("\r\n~OUTPUT,1,1,20.00\r\n");
+
         String line;
-        do {
-            line = nextLine();
-        } while (!line.startsWith("~"));
-        assertEquals("~OUTPUT,1,1,10.00", line);
+        while ((line = nextLine()).isEmpty()) {
+            // blank line sent by the new connection
+        }
+        assertEquals("~OUTPUT,1,1,20.00", line);
     }
 
     @Test

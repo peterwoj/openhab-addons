@@ -54,6 +54,8 @@ public class TelnetSession implements Closeable {
     private @Nullable PrintStream outstream;
 
     private CharBuffer charBuffer;
+    // Whether the start of the first line in charBuffer was discarded. Guarded by charBuffer.
+    private boolean firstLineTruncated;
     private List<TelnetSessionListener> listeners = new ArrayList<>();
 
     private @Nullable TelnetOptionHandler suppressGAOptionHandler;
@@ -105,6 +107,9 @@ public class TelnetSession implements Closeable {
         // Synchronized block prevents listener thread from attempting to read input before we're ready.
         synchronized (this.charBuffer) {
             logger.trace("TelnetSession open called");
+            // A partial line of the previous connection must not be joined to the input of this one
+            charBuffer.clear();
+            firstLineTruncated = false;
             try {
                 telnetClient.connect(host, port);
                 telnetClient.setKeepAlive(true);
@@ -185,7 +190,8 @@ public class TelnetSession implements Closeable {
     /**
      * Frees space in a full buffer. Complete lines nobody consumed are dropped and a partial last line is kept. A
      * partial line that fills the whole buffer can never be completed into a valid response, so it is dropped as
-     * well; keeping it would leave no room to read the rest of the input, and the session would stall.
+     * well; keeping it would leave no room to read the rest of the input, and the session would stall. The rest of
+     * such a line is not delivered either, because it could look like a valid response.
      */
     private void makeRoom() {
         charBuffer.flip();
@@ -194,8 +200,10 @@ public class TelnetSession implements Closeable {
         int lastLineEnd = data.lastIndexOf('\n');
         if (lastLineEnd == -1) {
             logger.debug("TelnetSession discarding {} characters without a line end", data.length());
+            firstLineTruncated = true;
         } else {
             charBuffer.put(data, lastLineEnd + 1, data.length());
+            firstLineTruncated = false;
         }
     }
 
@@ -217,6 +225,7 @@ public class TelnetSession implements Closeable {
 
             if (n != -1) {
                 lastLine = bufdata.substring(n + 1);
+                firstLineTruncated = false;
             } else {
                 lastLine = bufdata;
             }
@@ -241,6 +250,7 @@ public class TelnetSession implements Closeable {
 
                 if (n != -1) {
                     lastLine = bufdata.substring(n + 1);
+                    firstLineTruncated = false;
                 } else {
                     lastLine = bufdata;
                 }
@@ -249,6 +259,7 @@ public class TelnetSession implements Closeable {
             }
 
             this.charBuffer.clear();
+            firstLineTruncated = false; // what follows a prompt starts a new line
 
             return matcher.toMatchResult();
         }
@@ -265,9 +276,14 @@ public class TelnetSession implements Closeable {
 
             if (n != -1) {
                 leftover = bufdata.substring(n + 1);
-                bufdata = bufdata.substring(0, n).trim();
+                int start = firstLineTruncated ? bufdata.indexOf('\n') + 1 : 0;
+                firstLineTruncated = false;
 
-                lines = bufdata.split("\r\n");
+                if (start <= n) {
+                    bufdata = bufdata.substring(start, n).trim();
+
+                    lines = bufdata.split("\r\n");
+                }
             } else {
                 leftover = bufdata;
             }
