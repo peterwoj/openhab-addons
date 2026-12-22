@@ -16,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -187,6 +188,39 @@ public class SocketSessionTest {
             session.disconnect();
         }
 
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
+        while (sessionThreads() > 0 && System.nanoTime() < deadline) {
+            Thread.sleep(100);
+        }
+        assertEquals(0, sessionThreads(), "worker threads kept running after disconnect");
+    }
+
+    @Test
+    public void disconnectWhileConnectingLeavesTheSessionUsable() throws Exception {
+        // dispose() and a connection retry can run on different threads
+        BlockingQueue<Throwable> failures = new LinkedBlockingQueue<>();
+        Thread disconnector = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    session.disconnect();
+                } catch (IOException | RuntimeException e) {
+                    failures.add(e);
+                }
+            }
+        }, "test-disconnector");
+        disconnector.setDaemon(true);
+        disconnector.start();
+        try {
+            for (int i = 0; i < 200; i++) {
+                session.connect();
+            }
+        } finally {
+            disconnector.interrupt();
+            disconnector.join(TimeUnit.SECONDS.toMillis(WAIT_SECONDS));
+        }
+        session.disconnect();
+
+        assertEquals(List.of(), List.copyOf(failures));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS);
         while (sessionThreads() > 0 && System.nanoTime() < deadline) {
             Thread.sleep(100);

@@ -41,40 +41,51 @@ import org.slf4j.LoggerFactory;
  */
 public class PrgBridgeHandler extends BaseBridgeHandler {
 
+    private static final int TELNET_PORT = 23;
+
     private Logger logger = LoggerFactory.getLogger(PrgBridgeHandler.class);
 
-    /**
-     * The {@link PrgProtocolHandler} that handles the actual protocol. Will never be null
-     */
-    private PrgProtocolHandler protocolHandler;
+    private final int port;
 
     /**
-     * The {@link SocketSession} to the physical devices. Will never be null
+     * The {@link PrgProtocolHandler} that handles the actual protocol. Null until the handler is initialized
+     */
+    private volatile PrgProtocolHandler protocolHandler;
+
+    /**
+     * The {@link SocketSession} to the physical devices. Every {@link #initialize()} creates its own and
+     * {@link #dispose()} sets this to null, so work that was started for another session is recognized as outdated and
+     * cannot affect the current one. Guarded by this.
      */
     private SocketSession session;
 
     /**
-     * The retry connection event. Null if not retrying.
+     * The pending connection attempt. Null if there is none. Guarded by this.
      */
     private ScheduledFuture<?> retryConnectionJob;
 
     /**
-     * Constructs the handler from the {@link Bridge}. Simply calls the super constructor with the {@link Bridge},
-     * creates the session (unconnected) and the protocol handler.
+     * Constructs the handler from the {@link Bridge}.
      *
      * @param bridge a non-null {@link Bridge} the handler is for
      */
     public PrgBridgeHandler(Bridge bridge) {
+        this(bridge, TELNET_PORT);
+    }
+
+    // Package-private only so that unit tests can connect to a fake interface on another port
+    PrgBridgeHandler(Bridge bridge, int port) {
         super(bridge);
 
         if (bridge == null) {
             throw new IllegalArgumentException("thing cannot be null");
         }
 
-        final PrgBridgeConfig config = getPrgBridgeConfig();
-        session = new SocketSession(getThing().getUID().getAsString(), config.getIpAddress(), 23);
+        this.port = port;
+    }
 
-        protocolHandler = new PrgProtocolHandler(session, new PrgHandlerCallback() {
+    private PrgProtocolHandler createProtocolHandler(SocketSession session) {
+        return new PrgProtocolHandler(session, new PrgHandlerCallback() {
             @Override
             public void stateChanged(String channelId, State state) {
                 updateState(channelId, state);
@@ -82,6 +93,10 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
 
             @Override
             public void statusChanged(ThingStatus status, ThingStatusDetail detail, String msg) {
+                if (!isCurrent(session)) {
+                    return;
+                }
+
                 if (detail == ThingStatusDetail.NONE) {
                     updateStatus(status, msg);
                 } else {
@@ -89,7 +104,8 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
                 }
 
                 if (status != ThingStatus.ONLINE) {
-                    disconnect(true);
+                    disconnect(session);
+                    retryConnect(session);
                 }
             }
 
@@ -108,7 +124,7 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
     /**
      * Internal method to retrieve the {@link PrgProtocolHandler} used by the bridge
      *
-     * @return a non-null protocol handler to use
+     * @return the protocol handler to use, or null if the handler has not been initialized
      */
     PrgProtocolHandler getProtocolHandler() {
         return protocolHandler;
@@ -165,6 +181,12 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
             return;
         }
 
+        final PrgProtocolHandler protocolHandler = this.protocolHandler;
+        if (protocolHandler == null) {
+            logger.debug("Ignoring a command for {} because the bridge is not configured", id);
+            return;
+        }
+
         if (id.equals(PrgConstants.CHANNEL_ZONELOWERSTOP)) {
             protocolHandler.setZoneLowerStop();
         } else if (id.equals(PrgConstants.CHANNEL_ZONERAISESTOP)) {
@@ -201,7 +223,8 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
      * @param id a non-null, possibly empty channel id to refresh
      */
     private void handleRefresh(String id) {
-        if (getThing().getStatus() != ThingStatus.ONLINE) {
+        final PrgProtocolHandler protocolHandler = this.protocolHandler;
+        if (getThing().getStatus() != ThingStatus.ONLINE || protocolHandler == null) {
             return;
         }
 
@@ -228,7 +251,7 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
      * {@inheritDoc}
      *
      * Initializes the handler. This initialization will read/validate the configuration and will attempt to connect to
-     * the switch (via {{@link #retryConnect()}.
+     * the switch (via {{@link #retryConnect(SocketSession)}.
      */
     @Override
     public void initialize() {
@@ -245,78 +268,102 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
         }
 
         // Try initial connection in a scheduled task
-        this.scheduler.schedule(new Runnable() {
-            @Override
-            public void run() {
-                connect();
-            }
-        }, 1, TimeUnit.SECONDS);
+        final SocketSession newSession = new SocketSession(getThing().getUID().getAsString(), config.getIpAddress(),
+                port);
+        updateStatus(ThingStatus.UNKNOWN);
+        synchronized (this) {
+            session = newSession;
+            protocolHandler = createProtocolHandler(newSession);
+            // A command that fails before the first attempt is scheduled would schedule a later one in its place
+            scheduleConnect(newSession, 1);
+        }
+    }
+
+    private synchronized boolean isCurrent(SocketSession session) {
+        return session.equals(this.session);
+    }
+
+    /**
+     * Schedules a connection attempt unless one is pending already or the session is outdated.
+     */
+    private synchronized void scheduleConnect(SocketSession session, int delaySeconds) {
+        if (!isCurrent(session)) {
+            return;
+        }
+        if (retryConnectionJob != null) {
+            logger.debug("RetryConnection called when a retry connection is pending - ignoring request");
+            return;
+        }
+        final PrgProtocolHandler protocolHandler = this.protocolHandler;
+        retryConnectionJob = scheduler.schedule(() -> connect(session, protocolHandler), delaySeconds,
+                TimeUnit.SECONDS);
     }
 
     /**
      * Attempts to connect to the PRG unit. If successfully connect, the {@link PrgProtocolHandler#login()} will be
      * called to log into the unit. If a connection cannot be established (or login failed), the connection attempt will
-     * be retried later (via {@link #retryConnect()})
+     * be retried later (via {@link #retryConnect(SocketSession)})
      */
-    private void connect() {
+    private void connect(SocketSession session, PrgProtocolHandler protocolHandler) {
+        synchronized (this) {
+            if (!isCurrent(session)) {
+                return;
+            }
+            retryConnectionJob = null;
+        }
+
         final PrgBridgeConfig config = getPrgBridgeConfig();
 
         String response = "Server is offline - will try to reconnect later";
         try {
             logger.info("Attempting connection ...");
             session.connect();
+            if (!isCurrent(session)) {
+                // Disposed while connecting, so dispose() may have found nothing to disconnect
+                disconnect(session);
+                return;
+            }
 
             response = protocolHandler.login(config.getUserName());
             if (response == null) {
-                if (config != null) {
-                    updateStatus(ThingStatus.ONLINE);
-                    return;
-                }
+                // The login has already set the status to ONLINE, and the connection may have failed since
+                return;
             }
         } catch (Exception e) {
+            if (!isCurrent(session)) {
+                logger.debug("Connection attempt abandoned because the handler was disposed");
+                return;
+            }
             logger.error("Exception during connection attempt", e);
         }
 
+        if (!isCurrent(session)) {
+            return;
+        }
         updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, response);
-        retryConnect();
+        retryConnect(session);
     }
 
     /**
-     * Attempts to disconnect from the session and will optionally retry the connection attempt.
-     *
-     * @param retryConnection true to retry connection attempts after the disconnect
+     * Attempts to disconnect from the session.
      */
-    private void disconnect(boolean retryConnection) {
+    private void disconnect(SocketSession session) {
         try {
             session.disconnect();
         } catch (IOException e) {
             // ignore - we don't care
         }
-
-        if (retryConnection) {
-            retryConnect();
-        }
     }
 
     /**
      * Retries the connection attempt - schedules a job in {@link PrgBridgeConfig#getRetryPolling()} seconds to
-     * call the {@link #connect()} method. If a retry attempt is pending, the request is ignored.
+     * connect again. If a retry attempt is pending, the request is ignored.
      */
-    private void retryConnect() {
-        if (retryConnectionJob == null) {
-            final PrgBridgeConfig config = getPrgBridgeConfig();
-            if (config != null) {
-                logger.info("Will try to reconnect in {} seconds", config.getRetryPolling());
-                retryConnectionJob = this.scheduler.schedule(new Runnable() {
-                    @Override
-                    public void run() {
-                        retryConnectionJob = null;
-                        connect();
-                    }
-                }, config.getRetryPolling(), TimeUnit.SECONDS);
-            }
-        } else {
-            logger.debug("RetryConnection called when a retry connection is pending - ignoring request");
+    private void retryConnect(SocketSession session) {
+        final PrgBridgeConfig config = getPrgBridgeConfig();
+        if (config != null) {
+            logger.info("Will try to reconnect in {} seconds", config.getRetryPolling());
+            scheduleConnect(session, config.getRetryPolling());
         }
     }
 
@@ -339,11 +386,22 @@ public class PrgBridgeHandler extends BaseBridgeHandler {
     /**
      * {@inheritDoc}
      *
-     * Disposes of the handler. Will simply call {@link #disconnect(boolean)} to disconnect and NOT retry the
-     * connection
+     * Disposes of the handler. Cancels a pending connection attempt and disconnects without retrying the connection.
      */
     @Override
     public void dispose() {
-        disconnect(false);
+        final SocketSession currentSession;
+        synchronized (this) {
+            currentSession = session;
+            session = null;
+            final ScheduledFuture<?> job = retryConnectionJob;
+            if (job != null) {
+                job.cancel(false);
+                retryConnectionJob = null;
+            }
+        }
+        if (currentSession != null) {
+            disconnect(currentSession);
+        }
     }
 }
