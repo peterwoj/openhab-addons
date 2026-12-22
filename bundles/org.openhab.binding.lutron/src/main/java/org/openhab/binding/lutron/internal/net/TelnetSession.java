@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -183,7 +184,7 @@ public class TelnetSession implements Closeable {
 
     public MatchResult waitFor(String prompt, long timeout) throws InterruptedException {
         Pattern regex = Pattern.compile(prompt);
-        long startTime = timeout > 0 ? System.currentTimeMillis() : 0;
+        long startTime = System.nanoTime(); // not affected by changes of the system clock
 
         logger.trace("TelnetSession waitFor called with {} {}", prompt, timeout);
         synchronized (this.charBuffer) {
@@ -202,7 +203,7 @@ public class TelnetSession implements Closeable {
             Matcher matcher = regex.matcher(lastLine);
 
             while (!matcher.find()) {
-                long elapsed = timeout > 0 ? (System.currentTimeMillis() - startTime) : 0;
+                long elapsed = timeout > 0 ? TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startTime) : 0;
 
                 if ((timeout > 0 && elapsed >= timeout) || reader == null) {
                     break; // timed out or the session was closed: the returned result has no match
@@ -259,7 +260,7 @@ public class TelnetSession implements Closeable {
 
     public void writeLine(String line) throws IOException {
         synchronized (charBuffer) {
-            logger.trace("TelnetSession writeLine called with {}", line);
+            logger.trace("TelnetSession writeLine called"); // without the line, which can be a password
             PrintStream out = outstream;
             if (out == null) {
                 logger.debug("TelnetSession writeLine: outstream is null - session is closed");

@@ -20,7 +20,9 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.MatchResult;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -101,7 +103,9 @@ public class IPBridgeHandler extends LutronBridgeHandler {
     volatile long keepAliveTimeoutMs = TimeUnit.SECONDS.toMillis(KEEPALIVE_TIMEOUT_SECONDS);
     volatile long loginTimeoutMs = TimeUnit.SECONDS.toMillis(LOGIN_TIMEOUT_SECONDS);
 
-    private volatile boolean disposed;
+    // Changes with every initialize() and dispose(). Tasks and threads keep the value they were started with, so that
+    // one left over from before a dispose() has no effect, even if the handler has been initialized again since.
+    private final AtomicInteger generation = new AtomicInteger();
 
     public void setDiscoveryService(LutronDeviceDiscoveryService discoveryService) {
         this.discoveryService = discoveryService;
@@ -142,7 +146,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
 
     @Override
     public void initialize() {
-        disposed = false;
+        int newGeneration = generation.incrementAndGet();
         this.config = getConfigAs(IPBridgeConfig.class);
 
         if (validConfiguration(this.config)) {
@@ -151,7 +155,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
             sendDelay = (config.delay < 0) ? 0 : config.delay;
 
             updateStatus(ThingStatus.OFFLINE, "Connecting");
-            scheduler.submit(this::connect); // start the async connect task
+            scheduler.submit(() -> connect(newGeneration)); // start the async connect task
         }
     }
 
@@ -172,20 +176,24 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         return true;
     }
 
-    private void scheduleConnectRetry(long waitMinutes) {
-        logger.debug("Scheduling connection retry in {} minutes", waitMinutes);
-        connectRetryJob = scheduler.schedule(this::connect, waitMinutes, TimeUnit.MINUTES);
+    private boolean isOutdated(int taskGeneration) {
+        return taskGeneration != generation.get();
     }
 
-    private synchronized void connect() {
-        if (this.session.isConnected()) {
+    private void scheduleConnectRetry(int taskGeneration, long waitMinutes) {
+        logger.debug("Scheduling connection retry in {} minutes", waitMinutes);
+        connectRetryJob = scheduler.schedule(() -> connect(taskGeneration), waitMinutes, TimeUnit.MINUTES);
+    }
+
+    private synchronized void connect(int taskGeneration) {
+        if (isOutdated(taskGeneration) || this.session.isConnected()) {
             return;
         }
 
         logger.debug("Connecting to bridge at {}", config.ipAddress);
 
         try {
-            if (!login(config)) {
+            if (!login(config, taskGeneration)) {
                 updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "invalid username/password");
 
                 return;
@@ -193,17 +201,16 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         } catch (LutronSafemodeException e) {
             updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, "main repeater is in safe mode");
             disconnect();
-            scheduleConnectRetry(reconnectInterval); // Possibly a temporary problem. Try again later.
+            scheduleConnectRetry(taskGeneration, reconnectInterval); // Possibly a temporary problem. Try again later.
 
             return;
         } catch (IOException e) {
-            if (disposed) {
-                logger.debug("Login abandoned because the handler was disposed");
-                return;
-            }
-            updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, e.getMessage());
-            disconnect();
-            scheduleConnectRetry(reconnectInterval); // Possibly a temporary problem. Try again later.
+            handleLoginFailure(taskGeneration, e.getMessage());
+
+            return;
+        } catch (TimeoutException e) {
+            logger.debug("Login timed out: {}", e.getMessage());
+            handleLoginFailure(taskGeneration, "@text/offline.communication-error-login-timeout");
 
             return;
         } catch (InterruptedException e) {
@@ -213,6 +220,10 @@ public class IPBridgeHandler extends LutronBridgeHandler {
             disconnect();
 
             return;
+        }
+
+        if (isOutdated(taskGeneration)) {
+            return; // dispose() is waiting for this method to finish and then disconnects
         }
 
         updateStatus(ThingStatus.ONLINE);
@@ -231,15 +242,26 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         sendCommand(new LIPCommand(TargetType.BRIDGE, LutronOperation.QUERY, LutronCommandType.SYSTEM, null,
                 SYSTEM_DBEXPORTDATETIME));
 
-        messageSender = new Thread(this::sendCommandsThread, "OH-binding-" + getThing().getUID() + "-IPBridgeSender");
+        messageSender = new Thread(() -> sendCommandsThread(taskGeneration),
+                "OH-binding-" + getThing().getUID() + "-IPBridgeSender");
         messageSender.start();
 
         logger.debug("Starting keepAlive job with interval {}", heartbeatInterval);
-        keepAlive = scheduler.scheduleWithFixedDelay(this::sendKeepAlive, heartbeatInterval, heartbeatInterval,
-                TimeUnit.MINUTES);
+        keepAlive = scheduler.scheduleWithFixedDelay(() -> sendKeepAlive(taskGeneration), heartbeatInterval,
+                heartbeatInterval, TimeUnit.MINUTES);
     }
 
-    private void sendCommandsThread() {
+    private void handleLoginFailure(int taskGeneration, String statusDescription) {
+        if (isOutdated(taskGeneration)) {
+            logger.debug("Login abandoned because the handler was disposed");
+            return;
+        }
+        updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, statusDescription);
+        disconnect();
+        scheduleConnectRetry(taskGeneration, reconnectInterval); // Possibly a temporary problem. Try again later.
+    }
+
+    private void sendCommandsThread(int taskGeneration) {
         try {
             while (!Thread.currentThread().isInterrupted()) {
                 LutronCommandNew command = sendQueue.take();
@@ -249,12 +271,9 @@ public class IPBridgeHandler extends LutronBridgeHandler {
                 try {
                     session.writeLine(command.toString());
                 } catch (IOException e) {
-                    logger.warn("Communication error, will try to reconnect. Error: {}", e.getMessage());
-                    updateStatus(ThingStatusDetail.COMMUNICATION_ERROR);
-
                     sendQueue.add(command); // Requeue command
 
-                    reconnect();
+                    handleSendError(taskGeneration, e);
 
                     // reconnect() will start a new thread; terminate this one
                     break;
@@ -266,6 +285,16 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    private synchronized void handleSendError(int taskGeneration, IOException e) {
+        if (isOutdated(taskGeneration)) {
+            return; // dispose() closed the session
+        }
+
+        logger.warn("Communication error, will try to reconnect. Error: {}", e.getMessage());
+        updateStatus(ThingStatusDetail.COMMUNICATION_ERROR);
+        reconnect(taskGeneration);
     }
 
     private synchronized void disconnect() {
@@ -285,7 +314,8 @@ public class IPBridgeHandler extends LutronBridgeHandler {
             this.keepAliveReconnect.cancel(false);
         }
 
-        if (messageSender != null && messageSender.isAlive()) {
+        // The message sender reconnects after a write error. Interrupting itself would end the login that follows.
+        if (messageSender != null && messageSender.isAlive() && !messageSender.equals(Thread.currentThread())) {
             messageSender.interrupt();
         }
 
@@ -296,16 +326,25 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         }
     }
 
-    private synchronized void reconnect() {
+    private synchronized void reconnect(int taskGeneration) {
+        if (isOutdated(taskGeneration)) {
+            return;
+        }
+
         logger.debug("Keepalive timeout, attempting to reconnect to the bridge");
 
         updateStatus(ThingStatusDetail.DUTY_CYCLE);
         disconnect();
-        connect();
+        connect(taskGeneration);
     }
 
-    private boolean login(IPBridgeConfig config) throws IOException, InterruptedException, LutronSafemodeException {
+    private boolean login(IPBridgeConfig config, int taskGeneration)
+            throws IOException, InterruptedException, TimeoutException, LutronSafemodeException {
         this.session.open(config.ipAddress, telnetPort);
+        if (isOutdated(taskGeneration)) {
+            // dispose() may have closed the session just before it was opened, so nothing would end the wait below
+            throw new IOException("handler disposed");
+        }
         waitForPrompt("login:");
 
         // Sometimes the Lutron Smart Bridge Pro will request login more than once.
@@ -335,10 +374,10 @@ public class IPBridgeHandler extends LutronBridgeHandler {
      * Waits for a prompt during login. A bridge that accepts the connection but never prompts must not hold the
      * connect task, and with it the handler, indefinitely.
      */
-    private MatchResult waitForPrompt(String prompt) throws IOException, InterruptedException {
+    private MatchResult waitForPrompt(String prompt) throws InterruptedException, TimeoutException {
         MatchResult result = this.session.waitFor(prompt, loginTimeoutMs);
         if (!result.hasMatch()) {
-            throw new IOException("no " + prompt + " prompt from bridge");
+            throw new TimeoutException("no prompt matching " + prompt);
         }
         return result;
     }
@@ -445,10 +484,20 @@ public class IPBridgeHandler extends LutronBridgeHandler {
 
     // Package-private only so that unit tests can send a keepalive without waiting for the heartbeat schedule
     void sendKeepAlive() {
+        sendKeepAlive(generation.get());
+    }
+
+    // Package-private only so that unit tests can send a keepalive that is left over from an earlier generation
+    void sendKeepAlive(int taskGeneration) {
+        if (isOutdated(taskGeneration)) {
+            return;
+        }
+
         logger.debug("Scheduling keepalive reconnect job");
 
         // Reconnect if no response is received within 30 seconds.
-        keepAliveReconnect = scheduler.schedule(this::reconnect, keepAliveTimeoutMs, TimeUnit.MILLISECONDS);
+        keepAliveReconnect = scheduler.schedule(() -> reconnect(taskGeneration), keepAliveTimeoutMs,
+                TimeUnit.MILLISECONDS);
 
         logger.trace("Sending keepalive query");
         sendCommand(new LIPCommand(TargetType.BRIDGE, LutronOperation.QUERY, LutronCommandType.SYSTEM, null,
@@ -525,7 +574,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
 
     @Override
     public void dispose() {
-        disposed = true;
+        generation.incrementAndGet();
         // A login in progress holds the handler lock that disconnect() needs. Closing the session first ends it.
         try {
             this.session.close();
