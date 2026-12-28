@@ -90,6 +90,10 @@ public class IPBridgeHandlerTest {
     }
 
     private void start(Map<String, Object> extraConfig) {
+        start(extraConfig, TimeUnit.SECONDS.toMillis(30));
+    }
+
+    private void start(Map<String, Object> extraConfig, long loginTimeoutMs) {
         Map<String, Object> config = new HashMap<>();
         config.put("ipAddress", "127.0.0.1");
         config.put("user", "lutron");
@@ -99,6 +103,7 @@ public class IPBridgeHandlerTest {
         handler = new IPBridgeHandler(bridge);
         handler.setCallback(callback);
         handler.telnetPort = server.port();
+        handler.loginTimeoutMs = loginTimeoutMs;
         handler.initialize();
     }
 
@@ -470,6 +475,169 @@ public class IPBridgeHandlerTest {
 
         current.send("~OUTPUT,5,1,9.00\r\n");
         verify(dimmer, timeout(WAIT_MS)).handleUpdate(LutronCommandType.OUTPUT, "1", "9.00");
+    }
+
+    @Test
+    public void bridgeThatNeverPromptsIsACommunicationError() throws Exception {
+        start(Map.of(), 500);
+        server.accept();
+
+        verify(callback, timeout(WAIT_MS)).statusUpdated(eq(bridge),
+                argThat(info -> info.getStatusDetail() == ThingStatusDetail.COMMUNICATION_ERROR
+                        && "@text/offline.communication-error-login-timeout".equals(info.getDescription())));
+    }
+
+    @Test
+    public void bridgeThatStopsAfterTheUserNameIsACommunicationError() throws Exception {
+        start(Map.of(), 500);
+        FakeTelnetServer.Connection peer = server.accept();
+        peer.send("login: ");
+        assertEquals("lutron", peer.expectLine());
+
+        verifyStatus(ThingStatusDetail.COMMUNICATION_ERROR);
+        verify(callback, never()).statusUpdated(any(), argThat(info -> info.getStatus() == ThingStatus.ONLINE));
+    }
+
+    @Test
+    public void disposeDuringLoginReturnsPromptlyAndStaysQuiet() throws Exception {
+        start(Map.of());
+        server.accept(); // connected, but the bridge never prompts
+        Thread.sleep(300); // let the login start waiting for the prompt
+        clearInvocations(callback);
+
+        assertTimeoutPreemptively(Duration.ofSeconds(5), handler::dispose);
+
+        verify(callback, after(1_000).never()).statusUpdated(any(),
+                argThat(info -> info.getStatusDetail() == ThingStatusDetail.COMMUNICATION_ERROR));
+    }
+
+    @Test
+    public void connectTaskThatStartsAfterDisposeDoesNotConnect() throws Exception {
+        when(bridge.getConfiguration()).thenReturn(new Configuration(Map.of("ipAddress", "127.0.0.1")));
+        handler = new IPBridgeHandler(bridge);
+        handler.setCallback(callback);
+        handler.telnetPort = server.port();
+
+        // The connect task needs the handler's lock, so it cannot start before dispose() is done
+        synchronized (handler) {
+            handler.initialize();
+            handler.dispose();
+        }
+
+        assertNull(server.pollAccept(1_000), "the bridge connected after it was disposed");
+    }
+
+    /**
+     * Keeps the sender busy, so that dispose() closes the session under it. The peer reads everything, because a
+     * sender that is blocked on a full connection would hold up dispose().
+     */
+    private void keepSending(FakeTelnetServer.Connection peer) throws Exception {
+        Thread drain = new Thread(() -> {
+            try {
+                while (peer.readLine() != null) {
+                    // discard
+                }
+            } catch (IOException e) {
+                // the connection was closed
+            }
+        }, "test-drain");
+        drain.setDaemon(true);
+        drain.start();
+        for (int i = 0; i < 100_000; i++) {
+            sendMarker();
+        }
+    }
+
+    private void verifyNoConnectionProblem() {
+        verify(callback, never()).statusUpdated(any(),
+                argThat(info -> info.getStatusDetail() == ThingStatusDetail.COMMUNICATION_ERROR
+                        || info.getStatusDetail() == ThingStatusDetail.DUTY_CYCLE));
+    }
+
+    @Test
+    public void disposeWhileSendingStaysQuiet() throws Exception {
+        keepSending(online());
+        clearInvocations(callback);
+
+        assertTimeoutPreemptively(Duration.ofMillis(WAIT_MS), handler::dispose);
+
+        assertNull(server.pollAccept(1_000), "the bridge reconnected after it was disposed");
+        verifyNoConnectionProblem();
+    }
+
+    @Test
+    public void reconnectFromBeforeAReconfigurationIsIgnored() throws Exception {
+        online();
+        handler.keepAliveTimeoutMs = 100;
+        clearInvocations(callback);
+
+        // The keepalive reconnect starts, but needs the handler's lock and only gets it after the reconfiguration
+        synchronized (handler) {
+            handler.sendKeepAlive();
+            Thread.sleep(500);
+            handler.dispose();
+            handler.initialize();
+        }
+        login("GNET>");
+
+        verifyOnline(1);
+        assertNull(server.pollAccept(1_000), "the outdated task reconnected the bridge");
+        verifyNoConnectionProblem();
+    }
+
+    @Test
+    public void writeErrorFromBeforeAReconfigurationIsIgnored() throws Exception {
+        FakeTelnetServer.Connection first = online();
+        clearInvocations(callback);
+
+        // The sender notices that the peer is gone, but only gets the handler's lock after the reconfiguration
+        synchronized (handler) {
+            first.close();
+            for (int i = 0; i < 20; i++) {
+                sendMarker();
+                Thread.sleep(50);
+            }
+            handler.dispose();
+            handler.initialize();
+        }
+        login("GNET>");
+
+        verifyOnline(1);
+        verifyNoConnectionProblem();
+    }
+
+    @Test
+    public void keepaliveThatOverlapsDisposeDoesNotReconnect() throws Exception {
+        online();
+        handler.keepAliveTimeoutMs = 100;
+        clearInvocations(callback);
+
+        handler.dispose();
+        handler.sendKeepAlive(1); // the job was started by the first initialize()
+
+        assertNull(server.pollAccept(1_000), "the bridge reconnected after it was disposed");
+        verifyNoConnectionProblem();
+    }
+
+    @Test
+    public void writeErrorReconnects() throws Exception {
+        online().close();
+
+        // The first writes after the peer is gone can still succeed
+        FakeTelnetServer.Connection second = null;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WAIT_MS);
+        while (second == null && System.nanoTime() < deadline) {
+            sendMarker();
+            second = server.pollAccept(100);
+        }
+        assertNotNull(second, "the bridge did not reconnect");
+        second.send("login: ");
+        assertEquals("lutron", second.expectLine());
+        second.send("password: ");
+        assertEquals("integration", second.expectLine());
+        second.send("\r\nGNET> ");
+
+        verifyOnline(2);
     }
 
     @Test
