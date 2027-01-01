@@ -47,6 +47,7 @@ import org.slf4j.LoggerFactory;
 public class TelnetSession implements Closeable {
 
     private static final int BUFSIZE = 8192;
+    private static final int MAX_PROMPT_LENGTH = 64; // longer than any prompt of the protocol
 
     private final Logger logger = LoggerFactory.getLogger(TelnetSession.class);
 
@@ -202,9 +203,9 @@ public class TelnetSession implements Closeable {
 
     /**
      * Frees space in a full buffer. Complete lines nobody consumed are dropped and a partial last line is kept. A
-     * partial line that fills the whole buffer can never be completed into a valid response, so it is dropped as
-     * well; keeping it would leave no room to read the rest of the input, and the session would stall. The rest of
-     * such a line is not delivered either, because it could look like a valid response.
+     * partial line that fills the whole buffer can never be completed into a valid response. Keeping it would leave no
+     * room to read the rest of the input, and the session would stall, so only its end is kept, for waitFor() to find a
+     * prompt there. Such a line is not delivered, because the rest of it could look like a valid response.
      */
     private void makeRoom() {
         charBuffer.flip();
@@ -212,7 +213,9 @@ public class TelnetSession implements Closeable {
         charBuffer.clear();
         int lastLineEnd = data.lastIndexOf('\n');
         if (lastLineEnd == -1) {
-            logger.debug("TelnetSession discarding {} characters without a line end", data.length());
+            int keepFrom = data.length() - MAX_PROMPT_LENGTH;
+            logger.debug("TelnetSession discarding {} characters without a line end", keepFrom);
+            charBuffer.put(data, keepFrom, data.length());
             firstLineTruncated = true;
         } else {
             charBuffer.put(data, lastLineEnd + 1, data.length());

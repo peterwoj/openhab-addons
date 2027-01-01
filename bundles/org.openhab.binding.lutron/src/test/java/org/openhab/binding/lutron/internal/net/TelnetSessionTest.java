@@ -28,6 +28,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Tests for {@link TelnetSession} against a telnet peer on the loopback interface.
@@ -191,6 +193,19 @@ public class TelnetSessionTest {
         collectLines();
         peer.send("~OUTPUT,1,1,10.00\r\n");
         assertEquals("~OUTPUT,1,1,10.00", nextLine());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = { 8_184, 8_185, 8_186, 8_190, 8_192 })
+    public void promptAtTheEndOfTheBufferIsFound(int precedingCharacters) throws Exception {
+        session.open("127.0.0.1", server.port());
+        FakeTelnetServer.Connection peer = server.accept();
+
+        // All of it is there before anything waits for it, and the buffer holds 8192 characters
+        peer.send("X".repeat(precedingCharacters) + "login: ");
+        Thread.sleep(300);
+
+        assertTrue(session.waitFor("login:", TimeUnit.SECONDS.toMillis(2)).hasMatch());
     }
 
     @Test
