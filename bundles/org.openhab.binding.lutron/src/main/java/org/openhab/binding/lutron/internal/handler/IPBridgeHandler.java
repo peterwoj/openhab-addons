@@ -16,8 +16,8 @@ import java.io.IOException;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Date;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.BlockingDeque;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -76,6 +76,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
     private static final long KEEPALIVE_TIMEOUT_SECONDS = 30;
     private static final int DEFAULT_TELNET_PORT = 23;
     private static final long LOGIN_TIMEOUT_SECONDS = 30;
+    private static final long MIN_CONNECTION_SECONDS = 60;
 
     private final Logger logger = LoggerFactory.getLogger(IPBridgeHandler.class);
 
@@ -85,7 +86,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
     private int sendDelay;
 
     private TelnetSession session;
-    private BlockingQueue<LutronCommandNew> sendQueue = new LinkedBlockingQueue<>();
+    private BlockingDeque<LutronCommandNew> sendQueue = new LinkedBlockingDeque<>();
 
     private Thread messageSender;
     private ScheduledFuture<?> keepAlive;
@@ -102,6 +103,10 @@ public class IPBridgeHandler extends LutronBridgeHandler {
     volatile int telnetPort = DEFAULT_TELNET_PORT;
     volatile long keepAliveTimeoutMs = TimeUnit.SECONDS.toMillis(KEEPALIVE_TIMEOUT_SECONDS);
     volatile long loginTimeoutMs = TimeUnit.SECONDS.toMillis(LOGIN_TIMEOUT_SECONDS);
+    volatile long minConnectionMs = TimeUnit.SECONDS.toMillis(MIN_CONNECTION_SECONDS);
+
+    // When the latest login succeeded. Guarded by this.
+    private long connectedNanos;
 
     // Changes with every initialize() and dispose(). Tasks and threads keep the value they were started with, so that
     // one left over from before a dispose() has no effect, even if the handler has been initialized again since.
@@ -226,6 +231,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
             return; // dispose() is waiting for this method to finish and then disconnects
         }
 
+        connectedNanos = System.nanoTime();
         updateStatus(ThingStatus.ONLINE);
 
         // Disable prompts
@@ -271,7 +277,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
                 try {
                     session.writeLine(command.toString());
                 } catch (IOException e) {
-                    sendQueue.add(command); // Requeue command
+                    sendQueue.addFirst(command); // Requeue the command ahead of the ones issued after it
 
                     handleSendError(taskGeneration, e);
 
@@ -294,7 +300,13 @@ public class IPBridgeHandler extends LutronBridgeHandler {
 
         logger.warn("Communication error, will try to reconnect. Error: {}", e.getMessage());
         updateStatus(ThingStatusDetail.COMMUNICATION_ERROR);
-        reconnect(taskGeneration);
+        if (TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - connectedNanos) < minConnectionMs) {
+            // A bridge that accepts logins but soon drops the connection would otherwise be reconnected to in a loop
+            disconnect();
+            scheduleConnectRetry(taskGeneration, reconnectInterval);
+        } else {
+            reconnect(taskGeneration);
+        }
     }
 
     private synchronized void disconnect() {

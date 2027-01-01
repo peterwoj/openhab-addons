@@ -621,7 +621,9 @@ public class IPBridgeHandlerTest {
 
     @Test
     public void writeErrorReconnects() throws Exception {
-        online().close();
+        FakeTelnetServer.Connection first = online();
+        handler.minConnectionMs = 0;
+        first.close();
 
         // The first writes after the peer is gone can still succeed
         FakeTelnetServer.Connection second = null;
@@ -638,6 +640,48 @@ public class IPBridgeHandlerTest {
         second.send("\r\nGNET> ");
 
         verifyOnline(2);
+    }
+
+    @Test
+    public void writeErrorKeepsTheOrderOfTheWaitingCommands() throws Exception {
+        start(Map.of("delay", 20)); // so that commands are still waiting when a write fails
+        handler.minConnectionMs = 0;
+        FakeTelnetServer.Connection first = login("GNET>");
+        verifyOnline(1);
+        readLines(first, STARTUP_COMMANDS);
+
+        first.close();
+        for (int i = 101; i <= 150; i++) {
+            handler.sendCommand(
+                    new LIPCommand(TargetType.BRIDGE, LutronOperation.QUERY, LutronCommandType.SYSTEM, null, i));
+        }
+
+        FakeTelnetServer.Connection second = login("GNET>");
+        List<String> resent = new ArrayList<>();
+        String line;
+        while (!"#MONITORING,12,2".equals(line = second.expectLine())) {
+            resent.add(line);
+        }
+        assertTrue(resent.size() > 1, "no commands were waiting: " + resent);
+        List<String> expected = new ArrayList<>();
+        for (int i = 151 - resent.size(); i <= 150; i++) {
+            expected.add("?SYSTEM," + i);
+        }
+        assertEquals(expected, resent);
+    }
+
+    @Test
+    public void bridgeThatHangsUpRightAfterTheLoginIsNotReconnectedToAtOnce() throws Exception {
+        online().close();
+
+        // The first writes after the peer is gone can still succeed
+        for (int i = 0; i < 20; i++) {
+            sendMarker();
+            Thread.sleep(50);
+        }
+
+        verifyStatus(ThingStatusDetail.COMMUNICATION_ERROR);
+        assertNull(server.pollAccept(1_000), "the bridge was reconnected to without a pause");
     }
 
     @Test
