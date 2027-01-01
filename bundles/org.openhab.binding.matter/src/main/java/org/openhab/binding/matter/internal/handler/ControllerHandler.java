@@ -16,6 +16,7 @@ import static org.openhab.binding.matter.internal.MatterBindingConstants.*;
 
 import java.io.File;
 import java.math.BigInteger;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -54,11 +55,13 @@ import org.openhab.binding.matter.internal.client.dto.ws.OtaUpdateStatusMessage;
 import org.openhab.binding.matter.internal.client.dto.ws.PhysicalDeviceProperties;
 import org.openhab.binding.matter.internal.config.ControllerConfiguration;
 import org.openhab.binding.matter.internal.controller.MatterControllerClient;
+import org.openhab.binding.matter.internal.controller.TimeSynchronizer;
 import org.openhab.binding.matter.internal.discovery.MatterDiscoveryHandler;
 import org.openhab.binding.matter.internal.discovery.MatterDiscoveryService;
 import org.openhab.binding.matter.internal.util.TranslationService;
 import org.openhab.core.OpenHAB;
 import org.openhab.core.i18n.LocaleProvider;
+import org.openhab.core.i18n.TimeZoneProvider;
 import org.openhab.core.i18n.TranslationProvider;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.ChannelUID;
@@ -69,6 +72,7 @@ import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.BaseBridgeHandler;
 import org.openhab.core.thing.binding.ThingHandler;
 import org.openhab.core.thing.binding.ThingHandlerService;
+import org.openhab.core.thing.util.ThingHandlerHelper;
 import org.openhab.core.types.Command;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -84,15 +88,16 @@ import org.slf4j.LoggerFactory;
  * @author Dan Cunningham - Initial contribution
  */
 @NonNullByDefault
-public class ControllerHandler extends BaseBridgeHandler implements MatterClientListener, MatterDiscoveryHandler {
+public class ControllerHandler extends BaseBridgeHandler implements MatterDiscoveryHandler {
 
     private final Logger logger = LoggerFactory.getLogger(ControllerHandler.class);
     private static final int CONNECTION_TIMEOUT_MS = 300000; // 5 minutes to allow for slow devices to connect (like
                                                              // thread powered devices)
     private static final int DATA_REQUEST_TIMEOUT_MS = 300000;
     private final MatterWebsocketService websocketService;
-    // Set of nodes we are waiting to connect to
-    private Set<BigInteger> outstandingNodeRequests = Collections.synchronizedSet(new HashSet<>());
+    // Set of nodes we are waiting to connect to, a new one for each client so that a late answer to an old client
+    // cannot touch the requests of the current one
+    private volatile Set<BigInteger> outstandingNodeRequests = Collections.synchronizedSet(new HashSet<>());
     // Nodes with an existing requestAllNodeData call
     private final Map<BigInteger, ScheduledFuture<?>> pendingDataRequests = Collections
             .synchronizedMap(new HashMap<>());
@@ -115,19 +120,24 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
     private Map<BigInteger, NodeHandler> linkedNodes = Collections.synchronizedMap(new HashMap<>());
     private @Nullable MatterDiscoveryService discoveryService;
     private @Nullable ScheduledFuture<?> reconnectFuture;
-    private MatterControllerClient client;
+    private volatile MatterControllerClient client = new MatterControllerClient();
+    // The listener on the current client, null while disposed
+    private volatile @Nullable ClientListener clientListener;
     private boolean ready = false;
     private final TranslationService translationService;
     private final MatterFirmwareProvider firmwareProvider;
+    private final TimeZoneProvider timeZoneProvider;
+    private volatile TimeSynchronizer timeSynchronizer;
 
     public ControllerHandler(Bridge bridge, MatterWebsocketService websocketService,
-            TranslationService translationService, MatterFirmwareProvider firmwareProvider) {
+            TranslationService translationService, MatterFirmwareProvider firmwareProvider,
+            TimeZoneProvider timeZoneProvider) {
         super(bridge);
-        client = new MatterControllerClient();
-        client.addListener(this);
         this.websocketService = websocketService;
         this.translationService = translationService;
         this.firmwareProvider = firmwareProvider;
+        this.timeZoneProvider = timeZoneProvider;
+        this.timeSynchronizer = new TimeSynchronizer(client, timeZoneProvider, Clock.systemUTC());
     }
 
     @Override
@@ -138,6 +148,22 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
     @Override
     public void initialize() {
         logger.debug("initialize");
+        // A connection closed by dispose() reports that only later, so it must not share a client with the new one
+        MatterControllerClient newClient = new MatterControllerClient();
+        ClientListener listener = new ClientListener(newClient);
+        client = newClient;
+        timeSynchronizer = new TimeSynchronizer(newClient, timeZoneProvider, Clock.systemUTC());
+        clientListener = listener;
+        newClient.addListener(listener);
+        updateStatus(ThingStatus.UNKNOWN);
+        // A settings change does not initialize the nodes again
+        for (Thing thing : getThing().getThings()) {
+            if (thing.getHandler() instanceof NodeHandler handler && ThingHandlerHelper.isHandlerInitialized(thing)) {
+                linkedNodes.put(handler.getNodeId(), handler);
+                handler.setEndpointStatus(ThingStatus.UNKNOWN, ThingStatusDetail.NONE,
+                        translationService.getTranslation(THING_STATUS_DETAIL_CONTROLLER_WAITING_FOR_DATA));
+            }
+        }
         connect();
     }
 
@@ -145,9 +171,14 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
     public void dispose() {
         logger.debug("dispose");
         ready = false;
-        client.removeListener(this);
+        ClientListener listener = clientListener;
+        clientListener = null;
+        if (listener != null) {
+            listener.source.removeListener(listener);
+        }
         cancelReconnect();
-        outstandingNodeRequests.clear();
+        timeSynchronizer.stop();
+        outstandingNodeRequests = Collections.synchronizedSet(new HashSet<>());
         synchronized (pendingDataRequests) {
             pendingDataRequests.values().forEach(t -> t.cancel(false));
             pendingDataRequests.clear();
@@ -192,11 +223,12 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
     public void childHandlerDisposed(ThingHandler childHandler, Thing childThing) {
         super.childHandlerDisposed(childHandler, childThing);
         logger.debug("childHandlerDisposed {}", childHandler);
-        if (!ready) {
-            return;
-        }
         if (childHandler instanceof NodeHandler handler) {
+            // The node may already be linked while the controller is still connecting
             removeNode(handler.getNodeId());
+            if (!ready) {
+                return;
+            }
             try {
                 client.disconnectNode(handler.getNodeId()).get();
             } catch (InterruptedException e) {
@@ -257,8 +289,7 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         return translationService.getTranslationProvider();
     }
 
-    @Override
-    public void onEvent(NodeStateMessage message) {
+    void onEvent(NodeStateMessage message) {
         logger.debug("Node onEvent: node {} is {}", message.nodeId, message.state);
         switch (message.state) {
             case CONNECTED:
@@ -283,6 +314,7 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
                             translationService.getTranslation(THING_STATUS_DETAIL_CONTROLLER_WAITING_FOR_DATA));
                     requestAllNodeData(message.nodeId);
                 }
+                timeSynchronizer.nodeConnected(message.nodeId);
                 break;
             case STRUCTURECHANGED:
                 // A structure change means the node's endpoints/clusters changed, so the channels must be rebuilt
@@ -308,13 +340,13 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
                 connectionStates.put(message.nodeId, message.state);
                 scheduleOffline(message.nodeId, message.state);
                 clearPendingDataRequest(message.nodeId);
+                timeSynchronizer.nodeDisconnected(message.nodeId);
                 break;
             default:
         }
     }
 
-    @Override
-    public void onEvent(AttributeChangedMessage message) {
+    void onEvent(AttributeChangedMessage message) {
         NodeHandler handler = linkedNodes.get(message.path.nodeId);
         if (handler == null) {
             logger.debug("No handler found for node {}", message.path.nodeId);
@@ -323,26 +355,24 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         handler.onEvent(message);
     }
 
-    @Override
-    public void onEvent(EventTriggeredMessage message) {
+    void onEvent(EventTriggeredMessage message) {
         NodeHandler handler = linkedNodes.get(message.path.nodeId);
         if (handler == null) {
             logger.debug("No handler found for node {}", message.path.nodeId);
             return;
         }
         handler.onEvent(message);
+        timeSynchronizer.onEvent(message);
     }
 
-    @Override
-    public void onEvent(NodeDataMessage message) {
+    void onEvent(NodeDataMessage message) {
         logger.debug("NodeDataMessage onEvent: node {} is {}", message.node.id, message.node);
         clearPendingDataRequest(message.node.id);
         enumeratedNodes.add(message.node.id);
         updateNode(message.node);
     }
 
-    @Override
-    public void onEvent(OtaUpdateAvailableMessage message) {
+    void onEvent(OtaUpdateAvailableMessage message) {
         logger.debug("OtaUpdateAvailableMessage onEvent: node {} is {}", message.nodeId, message);
         NodeHandler handler = linkedNodes.get(message.nodeId);
         if (handler != null) {
@@ -355,8 +385,7 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         firmwareProvider.updateFirmwareInfo(thingUID, updateInfo);
     }
 
-    @Override
-    public void onEvent(OtaUpdateStatusMessage message) {
+    void onEvent(OtaUpdateStatusMessage message) {
         logger.debug("OtaUpdateStatusMessage onEvent: node {} is {}", message.nodeId, message.status);
         NodeHandler handler = linkedNodes.get(message.nodeId);
         if (handler != null) {
@@ -364,8 +393,7 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         }
     }
 
-    @Override
-    public void onEvent(IcdStateMessage message) {
+    void onEvent(IcdStateMessage message) {
         logger.debug("IcdStateMessage onEvent: node {} {} registered {}", message.nodeId, message.event,
                 message.registered);
         NodeHandler handler = linkedNodes.get(message.nodeId);
@@ -373,6 +401,9 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
             return;
         }
         handler.updateIcdState(message);
+        if (message.event == IcdEvent.CHECKED_IN) {
+            timeSynchronizer.nodeCheckedIn(message.nodeId);
+        }
         if (message.event == IcdEvent.CHECK_IN_MISSED) {
             updateEndpointStatuses(message.nodeId, ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
                     translationService.getTranslation(THING_STATUS_DETAIL_NODE_CHECK_IN_MISSED));
@@ -382,27 +413,15 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         }
     }
 
-    @Override
-    public void onEvent(BridgeEventMessage message) {
+    void onEvent(BridgeEventMessage message) {
     }
 
-    @Override
-    public void onConnect() {
-        logger.debug("Websocket connected");
-    }
-
-    @Override
-    public void onDisconnect(String reason) {
-        logger.debug("websocket disconnected");
-        setOffline(reason);
-    }
-
-    @Override
-    public void onReady() {
+    void onReady() {
         logger.debug("websocket ready");
         ready = true;
         updateStatus(ThingStatus.ONLINE);
         cancelReconnect();
+        timeSynchronizer.start(scheduler);
         linkedNodes.keySet().forEach(nodeId -> updateNode(nodeId));
     }
 
@@ -427,6 +446,7 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         connectionStates.remove(nodeId);
         pendingPhysicalProperties.remove(nodeId);
         enumeratedNodes.remove(nodeId);
+        timeSynchronizer.nodeRemoved(nodeId);
         NodeHandler handler = linkedNodes.remove(nodeId);
         if (handler != null) {
             firmwareProvider.removeFirmwareInfo(handler.getThing().getUID());
@@ -443,25 +463,31 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
     protected CompletableFuture<Void> updateNode(BigInteger id) {
         logger.debug("updateNode BEGIN {}", id);
 
+        Set<BigInteger> nodeRequests = outstandingNodeRequests;
         // If we are already waiting to get this node, return a completed future
         synchronized (this) {
             // If we are already waiting to get this node, return a completed future
-            if (!ready || outstandingNodeRequests.contains(id)) {
+            if (!ready || nodeRequests.contains(id)) {
                 return CompletableFuture.completedFuture(null);
             }
-            outstandingNodeRequests.add(id);
+            nodeRequests.add(id);
         }
 
+        ClientListener listener = clientListener;
         return client.initializeNode(id, CONNECTION_TIMEOUT_MS).thenAccept((Void) -> {
             disconnectedNodes.remove(id);
             logger.debug("updateNode END {}", id);
         }).exceptionally(e -> {
             logger.debug("Could not update node {}", id, e);
+            // A request that fails because its client was replaced says nothing about the node
+            if (listener != null && !listener.isCurrent()) {
+                throw new CompletionException(e);
+            }
             disconnectedNodes.add(id);
             updateEndpointStatuses(id, ThingStatus.OFFLINE, ThingStatusDetail.COMMUNICATION_ERROR,
                     connectionFailureText(id, e));
             throw new CompletionException(e);
-        }).whenComplete((node, e) -> outstandingNodeRequests.remove(id));
+        }).whenComplete((node, e) -> nodeRequests.remove(id));
     }
 
     /**
@@ -583,6 +609,7 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         disconnectedNodes.remove(node.id);
         if (handler != null) {
             handler.updateNode(node);
+            timeSynchronizer.nodeUpdated(node);
         } else {
             discoverChildNode(node);
         }
@@ -590,8 +617,9 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
 
     private void connect() {
         logger.debug("connect");
-        if (client.isConnected()) {
-            logger.debug("Client already connected");
+        // A retry can be scheduled by a signal that arrives while the handler is disposed
+        if (clientListener == null || client.isConnected()) {
+            logger.debug("Disposed or already connected");
             return;
         }
         String folderName = OpenHAB.getUserDataFolder() + File.separator + "matter";
@@ -676,12 +704,13 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
         }
     }
 
-    private void setOffline(@Nullable String message) {
+    private void setOffline(MatterControllerClient source, @Nullable String message) {
         logger.debug("setOffline {}", message);
         // The bridge may have been restarted independently while we were disconnected; the next
         // reconnect must perform a full enumeration even for sleepy nodes.
         enumeratedNodes.clear();
-        client.disconnect();
+        timeSynchronizer.stop();
+        source.disconnect();
         updateStatus(ThingStatusDetail.COMMUNICATION_ERROR, message);
         reconnect();
     }
@@ -694,6 +723,100 @@ public class ControllerHandler extends BaseBridgeHandler implements MatterClient
             ThingUID bridgeUID = getThing().getUID();
             ThingUID thingUID = new ThingUID(THING_TYPE_NODE, bridgeUID, node.id.toString());
             discoveryService.discoverNodeDevice(thingUID, bridgeUID, node);
+        }
+    }
+
+    /**
+     * Passes on the events of one client while that client is the current one. A client may still be calling its
+     * listeners when a settings change replaces it.
+     */
+    private class ClientListener implements MatterClientListener {
+        private final MatterControllerClient source;
+
+        ClientListener(MatterControllerClient source) {
+            this.source = source;
+        }
+
+        private boolean isCurrent() {
+            return equals(clientListener);
+        }
+
+        @Override
+        public void onDisconnect(String reason) {
+            if (isCurrent()) {
+                logger.debug("websocket disconnected");
+                setOffline(source, reason);
+            }
+        }
+
+        @Override
+        public void onConnect() {
+            if (isCurrent()) {
+                logger.debug("Websocket connected");
+            }
+        }
+
+        @Override
+        public void onReady() {
+            if (isCurrent()) {
+                ControllerHandler.this.onReady();
+            }
+        }
+
+        @Override
+        public void onEvent(NodeStateMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(AttributeChangedMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(EventTriggeredMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(BridgeEventMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(NodeDataMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(OtaUpdateAvailableMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(OtaUpdateStatusMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
+        }
+
+        @Override
+        public void onEvent(IcdStateMessage message) {
+            if (isCurrent()) {
+                ControllerHandler.this.onEvent(message);
+            }
         }
     }
 }

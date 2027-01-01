@@ -15,10 +15,19 @@ const argv: any = yargs(hideBin(process.argv)).argv;
 const logger = Logger.get("matter");
 Logger.level = LogLevel.DEBUG;
 Logger.format = LogFormat.PLAIN;
-// We handle SIGTERM/SIGINT ourselves so controllers can close before the process exits
+// We handle signals ourselves so controllers can close before the process exits
 Environment.default.vars.set("runtime.signals", false);
 
-process.on("SIGINT", () => void shutdownHandler("SIGINT"));
+if (argv.ignoreTerminalSignals) {
+    // openHAB's console signals (Ctrl+C, Ctrl+\, hangup) reach us because we share its process group.
+    // openHAB only stops us with SIGTERM.
+    // Adding a no-op listener stops Node from exiting on these signals.
+    for (const signal of ["SIGINT", "SIGQUIT", "SIGHUP"] as const) {
+        process.on(signal, () => logger.debug(`Ignoring ${signal}`));
+    }
+} else {
+    process.on("SIGINT", () => void shutdownHandler("SIGINT"));
+}
 process.on("SIGTERM", () => void shutdownHandler("SIGTERM"));
 // openHAB force kills the process 3 seconds after asking it to stop, so exit before that even if closing hangs
 const SHUTDOWN_TIMEOUT_MS = 2500;
@@ -87,16 +96,38 @@ const shutdownHandler = async (signal: string) => {
 
 export interface WebSocketSession extends WebSocket {
     controller?: Controller;
+    initialized?: Promise<void>;
     closing?: Promise<void>;
-    sendResponse(type: string, id: string, result?: any, error?: string, errorId?: string): void;
+    sendResponse(type: string, id: string, result?: any, error?: string, errorId?: string, clusterCode?: number): void;
     sendEvent(type: string, data?: any): void;
 }
 
 const socketPort = argv.port ? parseInt(argv.port) : 8888;
 const wss: Server = new WebSocket.Server({ port: socketPort, host: argv.host });
 
+// openHAB opens a replacement connection without waiting for the controller of the old one to close
+const HANDOVER_TIMEOUT_MS = 10000;
+const closingControllers = new Set<Controller>();
+const isClosing = (id: string) => [...closingControllers].some(controller => controller.id() === id);
+
+/** Waits until no other controller with this id is connected or closing, or until the timeout */
+async function waitForPreviousController(id: string) {
+    const isListed = () => [...wss.clients].some(client => (client as WebSocketSession).controller?.id() === id);
+    const deadline = Date.now() + HANDOVER_TIMEOUT_MS;
+    while ((isListed() || isClosing(id)) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+}
+
 wss.on("connection", (ws: WebSocketSession, req: IncomingMessage) => {
-    ws.sendResponse = (type: string, id: string, result?: any, error?: string, errorId?: string) => {
+    ws.sendResponse = (
+        type: string,
+        id: string,
+        result?: any,
+        error?: string,
+        errorId?: string,
+        clusterCode?: number,
+    ) => {
         const message: Message = {
             type: "response",
             message: {
@@ -105,6 +136,7 @@ wss.on("connection", (ws: WebSocketSession, req: IncomingMessage) => {
                 result,
                 error,
                 errorId,
+                clusterCode,
             },
         };
         logger.debug(`Sending response: ${toJSON(message)}`);
@@ -136,10 +168,17 @@ wss.on("connection", (ws: WebSocketSession, req: IncomingMessage) => {
 
     ws.on("close", () => {
         logger.info("WebSocket closed");
-        if (ws.controller) {
-            ws.closing = ws.controller.close().catch((error: Error) => {
-                logger.error(`Error closing controller: ${error}`);
-            });
+        const controller = ws.controller;
+        if (controller) {
+            closingControllers.add(controller);
+            // Wait for startup to finish before closing
+            ws.closing = Promise.resolve(ws.initialized)
+                .catch(() => {})
+                .then(() => controller.close())
+                .catch((error: Error) => {
+                    logger.error(`Error closing controller: ${error}`);
+                })
+                .finally(() => closingControllers.delete(controller));
         }
     });
 
@@ -164,6 +203,13 @@ wss.on("connection", (ws: WebSocketSession, req: IncomingMessage) => {
                 if (controllerName == null) {
                     throw new Error("No controllerName parameter in the request");
                 }
+                await waitForPreviousController(`client-${controllerName}`);
+                if (ws.readyState !== WebSocket.OPEN) {
+                    return;
+                }
+                if (isClosing(`client-${controllerName}`)) {
+                    logger.warn(`Controller with name ${controllerName} is still closing, starting a new one anyway`);
+                }
                 wss.clients.forEach((client: WebSocket) => {
                     const session = client as WebSocketSession;
                     if (session.controller && session.controller.id() === `client-${controllerName}`) {
@@ -172,7 +218,8 @@ wss.on("connection", (ws: WebSocketSession, req: IncomingMessage) => {
                 });
                 ws.controller = new ClientController(ws, params);
                 try {
-                    await ws.controller.init();
+                    ws.initialized = ws.controller.init();
+                    await ws.initialized;
                     ws.sendEvent("ready", "Controller initialized");
                 } catch (error: any) {
                     printError(logger, error, "ClientController.init()");

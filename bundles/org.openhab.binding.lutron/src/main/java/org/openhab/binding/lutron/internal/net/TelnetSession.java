@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.CharBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -131,7 +132,10 @@ public class TelnetSession implements Closeable {
                 }
             }
 
-            this.reader = new BufferedReader(new InputStreamReader(this.telnetClient.getInputStream()));
+            // The protocol is ASCII. A single-byte charset makes every byte a character, whereas a UTF-8 decoder would
+            // block the reader thread in readInput() on a stray byte that starts a longer character.
+            this.reader = new BufferedReader(
+                    new InputStreamReader(this.telnetClient.getInputStream(), StandardCharsets.ISO_8859_1));
             this.outstream = new PrintStream(this.telnetClient.getOutputStream());
         }
     }
@@ -162,15 +166,24 @@ public class TelnetSession implements Closeable {
 
     private void readInput() throws IOException {
         synchronized (charBuffer) {
+            BufferedReader reader = this.reader;
             if (reader != null) {
                 try {
-                    if (!charBuffer.hasRemaining()) {
-                        notifyInputAvailable(); // let listeners consume the complete lines first
+                    // This runs on the telnet client's reader thread, which is also the thread that queues incoming
+                    // data. A read that blocks here can never be satisfied, for example when the end-of-stream
+                    // notification of a previous connection already consumed the queued data, so only read what is
+                    // ready.
+                    while (reader.ready()) {
                         if (!charBuffer.hasRemaining()) {
-                            makeRoom();
+                            notifyInputAvailable(); // let listeners consume the complete lines first
+                            if (!charBuffer.hasRemaining()) {
+                                makeRoom();
+                            }
+                        }
+                        if (reader.read(charBuffer) <= 0) {
+                            break;
                         }
                     }
-                    reader.read(charBuffer);
                 } catch (IOException e) {
                     logger.debug("TelnetSession readInput: error reading: {}", e.getMessage());
                     throw (e);
