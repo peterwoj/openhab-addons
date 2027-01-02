@@ -108,6 +108,14 @@ public class IPBridgeHandler extends LutronBridgeHandler {
     // When the latest login succeeded. Guarded by this.
     private long connectedNanos;
 
+    // Changes with every disconnect, so that the tasks and the sender of an earlier connection can't affect the
+    // current one. Guarded by this.
+    private int connectionId;
+
+    // Whether the bridge was offline, so that waiting commands may be sent long after they were issued. Not set by a
+    // reconnect, which follows at once. Guarded by this.
+    private boolean discardWaitingCommands;
+
     // Changes with every initialize() and dispose(). Tasks and threads keep the value they were started with, so that
     // one left over from before a dispose() has no effect, even if the handler has been initialized again since.
     private final AtomicInteger generation = new AtomicInteger();
@@ -231,6 +239,11 @@ public class IPBridgeHandler extends LutronBridgeHandler {
             return; // dispose() is waiting for this method to finish and then disconnects
         }
 
+        if (discardWaitingCommands) {
+            discardWaitingCommands = false;
+            sendQueue.clear(); // before the things query their state, which they do when the bridge goes ONLINE
+        }
+        final int connection = connectionId;
         connectedNanos = System.nanoTime();
         updateStatus(ThingStatus.ONLINE);
 
@@ -248,12 +261,12 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         sendCommand(new LIPCommand(TargetType.BRIDGE, LutronOperation.QUERY, LutronCommandType.SYSTEM, null,
                 SYSTEM_DBEXPORTDATETIME));
 
-        messageSender = new Thread(() -> sendCommandsThread(taskGeneration),
+        messageSender = new Thread(() -> sendCommandsThread(taskGeneration, connection),
                 "OH-binding-" + getThing().getUID() + "-IPBridgeSender");
         messageSender.start();
 
         logger.debug("Starting keepAlive job with interval {}", heartbeatInterval);
-        keepAlive = scheduler.scheduleWithFixedDelay(() -> sendKeepAlive(taskGeneration), heartbeatInterval,
+        keepAlive = scheduler.scheduleWithFixedDelay(() -> sendKeepAlive(taskGeneration, connection), heartbeatInterval,
                 heartbeatInterval, TimeUnit.MINUTES);
     }
 
@@ -267,7 +280,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         scheduleConnectRetry(taskGeneration, reconnectInterval); // Possibly a temporary problem. Try again later.
     }
 
-    private void sendCommandsThread(int taskGeneration) {
+    private void sendCommandsThread(int taskGeneration, int connection) {
         try {
             while (!Thread.currentThread().isInterrupted()) {
                 LutronCommandNew command = sendQueue.take();
@@ -279,7 +292,7 @@ public class IPBridgeHandler extends LutronBridgeHandler {
                 } catch (IOException e) {
                     sendQueue.addFirst(command); // Requeue the command ahead of the ones issued after it
 
-                    handleSendError(taskGeneration, e);
+                    handleSendError(taskGeneration, connection, e);
 
                     // reconnect() will start a new thread; terminate this one
                     break;
@@ -293,9 +306,12 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         }
     }
 
-    private synchronized void handleSendError(int taskGeneration, IOException e) {
+    private synchronized void handleSendError(int taskGeneration, int connection, IOException e) {
         if (isOutdated(taskGeneration)) {
             return; // dispose() closed the session
+        }
+        if (connection != connectionId) {
+            return; // the connection was already replaced or given up while this waited for the lock
         }
 
         logger.warn("Communication error, will try to reconnect. Error: {}", e.getMessage());
@@ -330,6 +346,8 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         if (messageSender != null && messageSender.isAlive() && !messageSender.equals(Thread.currentThread())) {
             messageSender.interrupt();
         }
+        connectionId++;
+        discardWaitingCommands = true;
 
         try {
             this.session.close();
@@ -338,7 +356,14 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         }
     }
 
-    private synchronized void reconnect(int taskGeneration) {
+    private synchronized void handleKeepAliveTimeout(int taskGeneration, int connection) {
+        if (connection == connectionId) {
+            reconnect(taskGeneration);
+        }
+    }
+
+    // Package-private only so that unit tests can reconnect while a write error is being handled
+    synchronized void reconnect(int taskGeneration) {
         if (isOutdated(taskGeneration)) {
             return;
         }
@@ -346,7 +371,9 @@ public class IPBridgeHandler extends LutronBridgeHandler {
         logger.debug("Keepalive timeout, attempting to reconnect to the bridge");
 
         updateStatus(ThingStatusDetail.DUTY_CYCLE);
+        boolean wasOffline = discardWaitingCommands;
         disconnect();
+        discardWaitingCommands = wasOffline;
         connect(taskGeneration);
     }
 
@@ -495,21 +522,21 @@ public class IPBridgeHandler extends LutronBridgeHandler {
     }
 
     // Package-private only so that unit tests can send a keepalive without waiting for the heartbeat schedule
-    void sendKeepAlive() {
-        sendKeepAlive(generation.get());
+    synchronized void sendKeepAlive() {
+        sendKeepAlive(generation.get(), connectionId);
     }
 
     // Package-private only so that unit tests can send a keepalive that is left over from an earlier generation
-    void sendKeepAlive(int taskGeneration) {
-        if (isOutdated(taskGeneration)) {
+    synchronized void sendKeepAlive(int taskGeneration, int connection) {
+        if (isOutdated(taskGeneration) || connection != connectionId) {
             return;
         }
 
         logger.debug("Scheduling keepalive reconnect job");
 
         // Reconnect if no response is received within 30 seconds.
-        keepAliveReconnect = scheduler.schedule(() -> reconnect(taskGeneration), keepAliveTimeoutMs,
-                TimeUnit.MILLISECONDS);
+        keepAliveReconnect = scheduler.schedule(() -> handleKeepAliveTimeout(taskGeneration, connection),
+                keepAliveTimeoutMs, TimeUnit.MILLISECONDS);
 
         logger.trace("Sending keepalive query");
         sendCommand(new LIPCommand(TargetType.BRIDGE, LutronOperation.QUERY, LutronCommandType.SYSTEM, null,

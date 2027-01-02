@@ -25,6 +25,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -613,7 +615,7 @@ public class IPBridgeHandlerTest {
         clearInvocations(callback);
 
         handler.dispose();
-        handler.sendKeepAlive(1); // the job was started by the first initialize()
+        handler.sendKeepAlive(1, 0); // the job was started by the first initialize() for its first connection
 
         assertNull(server.pollAccept(1_000), "the bridge reconnected after it was disposed");
         verifyNoConnectionProblem();
@@ -671,17 +673,110 @@ public class IPBridgeHandlerTest {
     }
 
     @Test
-    public void bridgeThatHangsUpRightAfterTheLoginIsNotReconnectedToAtOnce() throws Exception {
-        online().close();
+    public void commandsFromBeforeAReconfigurationAreNotSent() throws Exception {
+        online();
+        handler.dispose();
+        sendMarker();
+        handler.initialize();
 
-        // The first writes after the peer is gone can still succeed
-        for (int i = 0; i < 20; i++) {
+        assertEquals("#MONITORING,12,2", login("GNET>").expectLine(), "a command from before was sent");
+    }
+
+    private CompletableFuture<FakeTelnetServer.Connection> loginInBackground() {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return login("GNET>");
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        });
+    }
+
+    @Test
+    public void keepaliveTimeoutOfAReplacedConnectionIsIgnored() throws Exception {
+        online();
+        handler.keepAliveTimeoutMs = 100;
+        CompletableFuture<FakeTelnetServer.Connection> second = loginInBackground();
+
+        // The timeout expires, but its task only gets the handler's lock after the reconnect
+        synchronized (handler) {
+            handler.sendKeepAlive();
+            Thread.sleep(500);
+            handler.reconnect(1); // the first initialize() started this generation
+        }
+
+        second.get(WAIT_MS, TimeUnit.MILLISECONDS);
+        assertNull(server.pollAccept(1_000), "the new connection was replaced");
+    }
+
+    @Test
+    public void commandsFromBeforeADelayedRetryAreNotSent() throws Exception {
+        start(Map.of("delay", 20)); // so that commands are still waiting when a write fails
+        handler.minConnectionMs = 0;
+        FakeTelnetServer.Connection first = login("GNET>");
+        verifyOnline(1);
+        readLines(first, STARTUP_COMMANDS);
+        long loginTimeoutMs = handler.loginTimeoutMs;
+        handler.loginTimeoutMs = 300;
+
+        first.close();
+        for (int i = 0; i < 50; i++) {
             sendMarker();
-            Thread.sleep(50);
+        }
+        // The reconnect that follows at once fails, so the next one is delayed
+        assertNull(server.accept().readLine());
+        handler.loginTimeoutMs = loginTimeoutMs;
+
+        CompletableFuture<Void> retry = CompletableFuture.runAsync(() -> handler.reconnect(1));
+        FakeTelnetServer.Connection third = login("GNET>");
+        retry.get(WAIT_MS, TimeUnit.MILLISECONDS);
+        assertEquals("#MONITORING,12,2", third.expectLine(), "a command from before the retry was sent");
+    }
+
+    @Test
+    public void writeErrorOfAReplacedConnectionIsIgnored() throws Exception {
+        FakeTelnetServer.Connection first = online();
+        clearInvocations(callback);
+        CompletableFuture<FakeTelnetServer.Connection> second = loginInBackground();
+
+        // The sender notices that the peer is gone, but only gets the handler's lock after the reconnect
+        synchronized (handler) {
+            first.close();
+            for (int i = 0; i < 20; i++) {
+                sendMarker();
+                Thread.sleep(50);
+            }
+            handler.reconnect(1); // the first initialize() started this generation
+        }
+
+        readLines(second.get(WAIT_MS, TimeUnit.MILLISECONDS), STARTUP_COMMANDS);
+        verifyOnline(1);
+        assertNull(server.pollAccept(500), "the new connection was replaced");
+        verify(callback, never()).statusUpdated(any(),
+                argThat(info -> info.getStatusDetail() == ThingStatusDetail.COMMUNICATION_ERROR));
+    }
+
+    @Test
+    public void bridgeThatHangsUpRightAfterTheLoginIsNotReconnectedToAtOnce() throws Exception {
+        start(Map.of("delay", 20)); // so that commands are still waiting when a write fails
+        FakeTelnetServer.Connection first = login("GNET>");
+        verifyOnline(1);
+        readLines(first, STARTUP_COMMANDS);
+
+        first.close();
+        for (int i = 101; i <= 150; i++) {
+            handler.sendCommand(
+                    new LIPCommand(TargetType.BRIDGE, LutronOperation.QUERY, LutronCommandType.SYSTEM, null, i));
         }
 
         verifyStatus(ThingStatusDetail.COMMUNICATION_ERROR);
         assertNull(server.pollAccept(1_000), "the bridge was reconnected to without a pause");
+
+        sendMarker();
+        CompletableFuture<Void> retry = CompletableFuture.runAsync(() -> handler.reconnect(1));
+        FakeTelnetServer.Connection second = login("GNET>");
+        retry.get(WAIT_MS, TimeUnit.MILLISECONDS);
+        assertEquals("#MONITORING,12,2", second.expectLine(), "a command from before the retry was sent");
     }
 
     @Test
